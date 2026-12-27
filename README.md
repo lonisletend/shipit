@@ -24,7 +24,7 @@ sudo install -m 755 shipit.py /usr/local/bin/shipit
 ## 使用
 
 ```sh
-shipit init              # 交互式创建项目配置（支持 dir / file，可选同步 cron）
+shipit init [name] [--type frontend|backend]  # 交互式创建配置（前后端向导分离，可选同步 cron）
 shipit list              # 列出项目、类型、服务与已部署版本
 shipit run keylime-api   # 手动触发
 shipit run --all         # 所有项目

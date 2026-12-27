@@ -1,4 +1,5 @@
 import ast
+import configparser
 import hashlib
 import io
 import json
@@ -330,6 +331,99 @@ class ShipitTest(unittest.TestCase):
         self.assertFalse(shipit.run_project(self.home, "api"))
         self.assertEqual(jar_path.read_bytes(), v1)
         self.assertEqual(self.home.load_state("api")["failed_version"], "2.0.0")
+
+    def test_init_frontend_flow_only_writes_frontend_fields(self):
+        deploy_dir = self.root / "www" / "html"
+        deploy_dir.parent.mkdir(parents=True)
+        self.mock_server.set_json(
+            "/lonisletend/keylime-client-next/releases/latest/download/latest.json",
+            {"version": "0.3.2"},
+        )
+        answers = iter([
+            "1",
+            "keylime-web",
+            "lonisletend/keylime-client-next",
+            str(deploy_dir),
+            "",  # tag default v{version}
+            "",  # asset default dist-v{version}.tar.gz
+            "",  # cron default
+            "",  # keep default
+            "n", # skip cron sync
+        ])
+        args = type("Args", (), {"name": None, "deploy_type": None, "overwrite": False})()
+        buf = io.StringIO()
+        with mock.patch("builtins.input", side_effect=lambda _: next(answers)), \
+                mock.patch("sys.stdout", buf):
+            self.assertEqual(shipit.cmd_init(self.home, args), 0)
+        self.assertEqual(list(answers), [])
+
+        ini_path = self.home.projects / "keylime-web.ini"
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(str(ini_path), encoding="utf-8")
+        section = dict(parser[shipit.CONFIG_SECTION])
+        self.assertEqual(section, {
+            "type": "dir",
+            "owner": "lonisletend",
+            "repo": "keylime-client-next",
+            "deploy_path": str(deploy_dir),
+            "cron": "*/10 * * * *",
+            "tag": "v{version}",
+            "asset": "dist-v{version}.tar.gz",
+            "keep": "5",
+        })
+        for forbidden in ("service", "post_deploy", "health_url", "health_timeout", "file_mode"):
+            self.assertNotIn(forbidden, section)
+
+    def test_init_backend_flow_infers_jar_asset_and_writes_service_fields(self):
+        jar_path = self.root / "app" / "keylime.jar"
+        jar_path.parent.mkdir(parents=True)
+        self.mock_server.set_json(
+            "/lonisletend/keylime-server/releases/latest/download/latest.json",
+            {"version": "0.3.2"},
+        )
+        answers = iter([
+            "2",
+            "keylime-api",
+            "lonisletend/keylime-server",
+            str(jar_path),
+            "",  # tag default v{version}
+            "",  # asset inferred keylime-v{version}.jar
+            "",  # file_mode inferred 0644
+            "keylime",
+            "http://127.0.0.1:8088/api/v1/auth/test",
+            "",  # health_timeout default 60
+            "",  # cron default
+            "",  # keep default
+            "n", # skip cron sync
+        ])
+        args = type("Args", (), {"name": None, "deploy_type": None, "overwrite": False})()
+        buf = io.StringIO()
+        with mock.patch("builtins.input", side_effect=lambda _: next(answers)), \
+                mock.patch.object(shipit, "check_service_permission", return_value=([], [])) as mock_svc_check, \
+                mock.patch("sys.stdout", buf):
+            self.assertEqual(shipit.cmd_init(self.home, args), 0)
+        self.assertEqual(list(answers), [])
+        mock_svc_check.assert_called_once_with("keylime")
+
+        ini_path = self.home.projects / "keylime-api.ini"
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(str(ini_path), encoding="utf-8")
+        section = dict(parser[shipit.CONFIG_SECTION])
+        self.assertEqual(section, {
+            "type": "file",
+            "owner": "lonisletend",
+            "repo": "keylime-server",
+            "deploy_path": str(jar_path),
+            "cron": "*/10 * * * *",
+            "tag": "v{version}",
+            "asset": "keylime-v{version}.jar",
+            "keep": "5",
+            "file_mode": "0644",
+            "service": "keylime",
+            "health_url": "http://127.0.0.1:8088/api/v1/auth/test",
+            "health_timeout": "60",
+        })
+        self.assertNotIn("post_deploy", section)
 
     def test_python36_compatibility_ast(self):
         source = Path(shipit.__file__).read_text(encoding="utf-8")

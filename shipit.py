@@ -494,6 +494,36 @@ class ProjectLock:
             self.fd.close()
 
 
+def check_service_permission(service):
+    """Return (errors, warnings) for restarting service via systemctl."""
+    errors, warnings = [], []
+    if not service:
+        return errors, warnings
+    user = pwd.getpwuid(os.geteuid()).pw_name
+    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    if not os.path.exists(systemctl):
+        errors.append(f"未找到 systemctl（{systemctl}），无法重启服务 {service}")
+    elif os.geteuid() != 0:
+        try:
+            res = subprocess.run(
+                ["sudo", "-n", "-l", systemctl, "restart", service],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                timeout=10,
+            )
+            if res.returncode != 0:
+                sudoers = f"/etc/sudoers.d/shipit-{service}"
+                rule = f"{user} ALL=(root) NOPASSWD: {systemctl} restart {service}, {systemctl} is-active {service}"
+                warnings.append(
+                    f"当前用户 {user} 可能缺少免密重启服务 {service} 的权限。\n"
+                    f"  一次性授权：echo {shlex.quote(rule)} | sudo tee {shlex.quote(sudoers)} && sudo chmod 440 {shlex.quote(sudoers)}"
+                )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return errors, warnings
+
+
 def check_deploy_path(deploy_path, deploy_type="dir", service=""):
     """Return (errors, warnings) for deploying into deploy_path as the current user."""
     deploy_path = Path(deploy_path)
@@ -539,27 +569,9 @@ def check_deploy_path(deploy_path, deploy_type="dir", service=""):
                 )
 
     if service:
-        systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
-        if not os.path.exists(systemctl):
-            errors.append(f"未找到 systemctl（{systemctl}），无法重启服务 {service}")
-        elif os.geteuid() != 0:
-            try:
-                res = subprocess.run(
-                    ["sudo", "-n", "-l", systemctl, "restart", service],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    encoding="utf-8",
-                    timeout=10,
-                )
-                if res.returncode != 0:
-                    sudoers = f"/etc/sudoers.d/shipit-{service}"
-                    rule = f"{user} ALL=(root) NOPASSWD: {systemctl} restart {service}, {systemctl} is-active {service}"
-                    warnings.append(
-                        f"当前用户 {user} 可能缺少免密重启服务 {service} 的权限。\n"
-                        f"  一次性授权：echo {shlex.quote(rule)} | sudo tee {shlex.quote(sudoers)} && sudo chmod 440 {shlex.quote(sudoers)}"
-                    )
-            except (OSError, subprocess.SubprocessError):
-                pass
+        svc_errors, svc_warnings = check_service_permission(service)
+        errors.extend(svc_errors)
+        warnings.extend(svc_warnings)
     return errors, warnings
 
 
@@ -696,6 +708,30 @@ def validate_file_mode(v):
     return None if 0 <= m <= 0o777 else "权限范围应为 0000-0777"
 
 
+def normalize_deploy_type(raw):
+    value = str(raw).strip().lower()
+    if value in ("1", "dir", "frontend"):
+        return "dir"
+    if value in ("2", "file", "backend"):
+        return "file"
+    return None
+
+
+def infer_file_asset_default(deploy_path, repo):
+    p = Path(deploy_path)
+    if p.suffix:
+        return f"{p.stem}-v{{version}}{p.suffix}"
+    if p.name:
+        return f"{p.name}-v{{version}}"
+    return f"{repo}-v{{version}}"
+
+
+def infer_file_mode_default(deploy_path):
+    if Path(deploy_path).suffix.lower() in (".jar", ".war", ".zip", ".gz", ".tgz"):
+        return "0644"
+    return "0755"
+
+
 def cmd_init(home, args):
     home.ensure()
     existing = set(home.project_names())
@@ -707,75 +743,113 @@ def cmd_init(home, args):
             return "项目已存在（使用 --overwrite 覆盖）"
         return None
 
-    name = args.name if args.name and not validate_name(args.name) else ask("项目名称", validate=validate_name)
-    deploy_type = ask(
-        "部署类型（dir=前端目录包 / file=后端单文件如 JAR）",
-        DEFAULTS["type"],
-        lambda v: None if v.lower() in ("dir", "file") else "请输入 dir 或 file",
-    ).lower()
-    owner = ask("GitHub owner")
-    if "/" in owner:
-        owner, repo_default = owner.split("/", 1)
+    if getattr(args, "deploy_type", None):
+        deploy_type = normalize_deploy_type(args.deploy_type)
     else:
-        repo_default = None
-    repo = ask("GitHub repo", repo_default)
-    path_prompt = (
-        "部署文件路径（如 /opt/apps/keylime/keylime.jar，将被替换为软链）"
-        if deploy_type == "file"
-        else "部署目录（nginx root，将被替换为软链）"
-    )
-    service = ask_optional(
-        "systemd 服务名（留空跳过，如 keylime）",
-        validate=lambda v: None if SERVICE_RE.match(v) else "包含非法字符",
-    )
-    post_deploy = ask_optional("自定义部署后命令（留空跳过）")
-    health_url = ask_optional("健康检查 URL（留空跳过，如 http://127.0.0.1:8088/api/v1/auth/test）")
-    health_timeout = int(
-        ask("健康检查超时秒数", DEFAULTS["health_timeout"], lambda v: None if v.isdigit() and int(v) >= 1 else "请输入正整数")
-    ) if health_url else DEFAULTS["health_timeout"]
-    file_mode = ask("文件权限（如 JAR 用 0644，二进制用 0755）", DEFAULTS["file_mode"], validate_file_mode) if deploy_type == "file" else ""
-
-    while True:
-        deploy_path = ask(
-            path_prompt,
-            validate=lambda v: None if os.path.isabs(os.path.expanduser(v)) else "请填写绝对路径",
+        print("请选择部署类型：")
+        print("  1) 前端静态站点（解压 .tar.gz 目录包，原子切换 nginx 软链）")
+        print("  2) 后端服务（单文件如 Spring Boot JAR / 二进制，切软链 + 重启 + 健康检查）")
+        raw_type = ask(
+            "请选择 [1/2]",
+            "1",
+            lambda v: None if normalize_deploy_type(v) else "请输入 1/2（或 frontend/backend、dir/file）",
         )
-        errors, warnings = check_deploy_path(os.path.expanduser(deploy_path), deploy_type, service)
-        for w in warnings:
-            print(f"  警告：{w}")
-        if not errors:
-            break
-        for e in errors:
-            print(f"  错误：{e}")
-        if input("  仍然使用该配置（稍后自行授权）？[y/N]: ").strip().lower() in ("y", "yes"):
-            break
+        deploy_type = normalize_deploy_type(raw_type)
 
-    default_tag = "v{version}" if deploy_type == "file" else DEFAULTS["tag"]
-    default_asset = "{repo}-v{version}.jar" if deploy_type == "file" else DEFAULTS["asset"]
-    cron = ask("cron 表达式", DEFAULTS["cron"], validate_cron)
-    tag = ask("release tag 模板", default_tag, lambda v: None if "{version}" in v else "需包含 {version}")
-    asset = ask("产物文件名模板", default_asset, lambda v: None if "{version}" in v else "需包含 {version}")
-    keep = int(ask("保留版本数", DEFAULTS["keep"], lambda v: None if v.isdigit() and int(v) >= 1 else "请输入正整数"))
+    name = args.name if args.name and not validate_name(args.name) else ask("项目名称", validate=validate_name)
+    repo_input = ask("GitHub 仓库（owner/repo 或 owner）")
+    if "/" in repo_input:
+        parts = [part.strip() for part in repo_input.split("/", 1)]
+        if parts[0] and parts[1] and "/" not in parts[1]:
+            owner, repo = parts
+        else:
+            owner = parts[0] or ask("GitHub owner")
+            repo = ask("GitHub repo", parts[1] or None)
+    else:
+        owner = repo_input
+        repo = ask("GitHub repo")
+
+    def prompt_deploy_path(prompt_text):
+        while True:
+            raw_path = ask(
+                prompt_text,
+                validate=lambda v: None if os.path.isabs(os.path.expanduser(v)) else "请填写绝对路径",
+            )
+            expanded = os.path.expanduser(raw_path)
+            errors, warnings = check_deploy_path(expanded, deploy_type)
+            for w in warnings:
+                print(f"  警告：{w}")
+            if not errors:
+                return expanded
+            for e in errors:
+                print(f"  错误：{e}")
+            if input("  仍然使用该配置（稍后自行授权）？[y/N]: ").strip().lower() in ("y", "yes"):
+                return expanded
 
     cfg = {
         "type": deploy_type,
         "owner": owner,
         "repo": repo,
-        "deploy_path": os.path.expanduser(deploy_path),
-        "cron": cron,
-        "tag": tag,
-        "asset": asset,
-        "keep": keep,
     }
-    if service:
-        cfg["service"] = service
-    if post_deploy:
-        cfg["post_deploy"] = post_deploy
-    if health_url:
-        cfg["health_url"] = health_url
-        cfg["health_timeout"] = health_timeout
-    if file_mode:
-        cfg["file_mode"] = format(int(file_mode, 8), "04o")
+
+    if deploy_type == "dir":
+        print("\n--- 前端静态站点配置 ---")
+        cfg["deploy_path"] = prompt_deploy_path("部署目录（nginx root，将被替换为软链）")
+        tag = ask("release tag 模板", "v{version}", lambda v: None if "{version}" in v else "需包含 {version}")
+        asset = ask("前端压缩包文件名模板", DEFAULTS["asset"], lambda v: None if "{version}" in v else "需包含 {version}")
+        cron = ask("cron 检查频率", DEFAULTS["cron"], validate_cron)
+        keep = int(ask("保留历史版本数", DEFAULTS["keep"], lambda v: None if v.isdigit() and int(v) >= 1 else "请输入正整数"))
+        cfg.update({
+            "cron": cron,
+            "tag": tag,
+            "asset": asset,
+            "keep": keep,
+        })
+    else:
+        print("\n--- 后端服务配置 ---")
+        deploy_path = prompt_deploy_path("部署文件路径（如 /opt/apps/keylime/keylime.jar，将被替换为软链）")
+        tag = ask("release tag 模板", "v{version}", lambda v: None if "{version}" in v else "需包含 {version}")
+        default_asset = infer_file_asset_default(deploy_path, repo)
+        asset = ask("产物文件名模板", default_asset, lambda v: None if "{version}" in v else "需包含 {version}")
+        default_mode = infer_file_mode_default(deploy_path)
+        file_mode = ask("文件权限（JAR 用 0644，二进制用 0755）", default_mode, validate_file_mode)
+
+        service = ask_optional(
+            "systemd 服务名（留空跳过，如 keylime）",
+            validate=lambda v: None if SERVICE_RE.match(v) else "包含非法字符",
+        )
+        post_deploy = ""
+        if service:
+            svc_errors, svc_warnings = check_service_permission(service)
+            for w in svc_warnings:
+                print(f"  警告：{w}")
+            for e in svc_errors:
+                print(f"  错误：{e}")
+        else:
+            post_deploy = ask_optional("自定义重启/部署后命令（留空跳过）")
+
+        health_url = ask_optional("健康检查 URL（留空跳过，如 http://127.0.0.1:8088/api/v1/auth/test）")
+        health_timeout = int(
+            ask("健康检查超时秒数", DEFAULTS["health_timeout"], lambda v: None if v.isdigit() and int(v) >= 1 else "请输入正整数")
+        ) if health_url else None
+
+        cron = ask("cron 检查频率", DEFAULTS["cron"], validate_cron)
+        keep = int(ask("保留历史版本数", DEFAULTS["keep"], lambda v: None if v.isdigit() and int(v) >= 1 else "请输入正整数"))
+        cfg.update({
+            "deploy_path": deploy_path,
+            "cron": cron,
+            "tag": tag,
+            "asset": asset,
+            "keep": keep,
+            "file_mode": format(int(file_mode, 8), "04o"),
+        })
+        if service:
+            cfg["service"] = service
+        if post_deploy:
+            cfg["post_deploy"] = post_deploy
+        if health_url:
+            cfg["health_url"] = health_url
+            cfg["health_timeout"] = health_timeout
 
     path = home.projects / f"{name}.ini"
     write_config(path, cfg)
@@ -935,6 +1009,13 @@ def main(argv=None):
 
     s = sub.add_parser("init", help="交互式创建项目配置")
     s.add_argument("name", nargs="?")
+    s.add_argument(
+        "--type",
+        dest="deploy_type",
+        choices=["dir", "file", "frontend", "backend"],
+        default=None,
+        help="部署类型（frontend/dir 为前端静态站点，backend/file 为后端单文件）",
+    )
     s.add_argument("--overwrite", action="store_true", help="覆盖同名项目")
     s.set_defaults(func=cmd_init)
 
